@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"time"
 
+	"github.com/contbank/grok/telemetria"
 	"google.golang.org/grpc/reflection"
 
 	swaggerFiles "github.com/swaggo/files"
@@ -115,6 +116,7 @@ func New(opts ...APIOption) *API {
 		restricteds = append(restricteds, server.settings.Log.Restricteds...)
 	}
 
+	server.Engine.Use(telemetria.Gin()) // antes do log: o logger por requisição já nasce dentro do trace
 	server.Engine.Use(LogMiddleware(restricteds))
 
 	if server.cors {

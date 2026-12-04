@@ -1,10 +1,12 @@
 package grok
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
 
+	"github.com/contbank/grok/telemetria"
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/sirupsen/logrus"
 )
@@ -115,7 +117,13 @@ func (s *MessageBrokerSubscriber) handleAMQPDelivery(delivery amqp.Delivery) {
 		return
 	}
 
-	if err := s.handler(bodyMessage); err != nil {
+	// Um span CONSUMER por tentativa, filho do span de quem publicou (traceparent nos headers). Sem traceparent
+	// e sem SDK ligado, o span é inerte. O handler do serviço não recebe ctx (assinatura atual), então os spans
+	// de banco/HTTP dentro dele só entram no trace quando o serviço migrar para um handler com contexto.
+	_, fim := telemetria.Consumindo(context.Background(), s.subscriberID, delivery)
+	err := s.handler(bodyMessage)
+	fim(err)
+	if err != nil {
 		s.retryOrDeadLetterAMQP(delivery, err)
 		return
 	}

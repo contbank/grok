@@ -3,6 +3,7 @@ package grok
 import (
 	"context"
 
+	"github.com/contbank/grok/telemetria"
 	"github.com/go-redis/redis/v8"
 	"github.com/sirupsen/logrus"
 )
@@ -25,6 +26,7 @@ func NewRedisConnection(connectionString string) *redis.Client {
 	}
 
 	client := redis.NewClient(options)
+	client.AddHook(telemetria.GanchoRedis{})
 
 	_, err = client.Ping(context.Background()).Result()
 
