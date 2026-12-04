@@ -56,7 +56,7 @@ func LogMiddleware(restricteds []string) gin.HandlerFunc {
 		fields["request_id"] = requestID.String()
 		fields["response"] = response(blw, restricteds)
 
-		logrus.WithFields(fields).Infof(
+		logrus.WithContext(c.Request.Context()).WithFields(fields).Infof(
 			"Request incoming from %s elapsed %s completed with %d",
 			c.ClientIP(),
 			elapsed.String(),

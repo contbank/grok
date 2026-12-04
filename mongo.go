@@ -7,6 +7,7 @@ import (
 	"io/ioutil"
 	"strings"
 
+	"github.com/contbank/grok/telemetria"
 	"github.com/sirupsen/logrus"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
@@ -21,9 +22,9 @@ func NewMongoConnection(connectionString string, caFilePath *string) *mongo.Clie
 	if caFilePath != nil {
 		tlsConfig := getCustomTLSConfig(*caFilePath)
 
-		client, err = mongo.NewClient(options.Client().ApplyURI(connectionString).SetTLSConfig(tlsConfig))
+		client, err = mongo.NewClient(options.Client().ApplyURI(connectionString).SetTLSConfig(tlsConfig).SetMonitor(telemetria.MonitorMongo()))
 	} else {
-		client, err = mongo.NewClient(options.Client().ApplyURI(connectionString))
+		client, err = mongo.NewClient(options.Client().ApplyURI(connectionString).SetMonitor(telemetria.MonitorMongo()))
 	}
 
 	if err != nil {

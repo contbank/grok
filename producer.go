@@ -1,11 +1,13 @@
 package grok
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/contbank/grok/telemetria"
 	"github.com/sirupsen/logrus"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -65,6 +67,21 @@ func (p *MessageBrokerProducer) PublishMany(topics []string, data interface{}) (
 
 // PublishWihAttribrutes ...
 func (p *MessageBrokerProducer) PublishWithAttributes(topicID string, data interface{}, attributes map[string]string) (string, error) {
+	return p.PublishWithAttributesContext(context.Background(), topicID, data, attributes)
+}
+
+// PublishContext é o Publish que leva o contexto: com um trace aberto em ctx, publica o span PRODUCER e manda o
+// traceparent nos headers (RabbitMQ), para o consumidor continuar o mesmo trace. Sem trace, igual ao Publish.
+func (p *MessageBrokerProducer) PublishContext(ctx context.Context, topicID string, data interface{}, attributes ...map[string]string) (string, error) {
+	var attrs map[string]string
+	if len(attributes) > 0 {
+		attrs = attributes[0]
+	}
+	return p.PublishWithAttributesContext(ctx, topicID, data, attrs)
+}
+
+// PublishWithAttributesContext é o PublishWithAttributes que leva o contexto (ver PublishContext).
+func (p *MessageBrokerProducer) PublishWithAttributesContext(ctx context.Context, topicID string, data interface{}, attributes map[string]string) (string, error) {
 	body, err := json.Marshal(data)
 
 	if err != nil {
@@ -72,7 +89,7 @@ func (p *MessageBrokerProducer) PublishWithAttributes(topicID string, data inter
 	}
 
 	if p.amqpChannel != nil {
-		return p.publishAMQP(topicID, body, attributes)
+		return p.publishAMQP(ctx, topicID, body, attributes)
 	}
 
 	topic, err := createTopicIfNotExists(p.snsSvc, topicID, attributes)
@@ -133,25 +150,34 @@ func (p *MessageBrokerProducer) PublishWithAttributes(topicID string, data inter
 // ordem dentro de uma única fila já é garantida nativamente pelo RabbitMQ, mas deduplicação por grupo não
 // é implementada. Se algum serviço migrado depender de deduplicação FIFO de verdade, isso precisa de
 // desenho específico antes de migrar aquele fluxo.
-func (p *MessageBrokerProducer) publishAMQP(topicID string, body []byte, attributes map[string]string) (string, error) {
+func (p *MessageBrokerProducer) publishAMQP(ctx context.Context, topicID string, body []byte, attributes map[string]string) (string, error) {
 	if err := amqpDeclareTopicExchange(p.amqpChannel, topicID); err != nil {
 		return "", err
 	}
 
 	messageID := amqpNewMessageID()
 
+	msg := amqp.Publishing{
+		ContentType:  "application/json",
+		DeliveryMode: amqp.Persistent,
+		MessageId:    messageID,
+		Body:         body,
+	}
+
+	// só dentro de um trace já aberto: publicação sem contexto não cria span solto
+	fim := func(error) {}
+	if telemetria.ComTrace(ctx) {
+		_, fim = telemetria.Publicando(ctx, topicID, "", &msg)
+	}
+
 	err := p.amqpChannel.Publish(
 		topicID, // exchange
 		"",      // routing key (fanout ignora)
 		false,   // mandatory
 		false,   // immediate
-		amqp.Publishing{
-			ContentType:  "application/json",
-			DeliveryMode: amqp.Persistent,
-			MessageId:    messageID,
-			Body:         body,
-		},
+		msg,
 	)
+	fim(err)
 	if err != nil {
 		return "", err
 	}
