@@ -67,9 +67,28 @@ func Iniciar(ctx context.Context) (encerrar func(), err error) {
 	return encerrar, nil
 }
 
-// ComTrace diz se o contexto já está dentro de um trace.
+// resolver devolve um contexto que enxerga o trace da requisição mesmo quando o serviço passou o *gin.Context como
+// ctx (o padrão nos controllers). O *gin.Context não entrega o contexto da requisição em Value(): no gin 1.7 nunca,
+// e no 1.8+ só com engine.ContextWithFallback ligado, que por padrão não está. Ligar o fallback faria o cancelamento
+// do cliente propagar para as chamadas de saída; aqui só se copia o span, então Done/Err ficam como estão.
+func resolver(ctx context.Context) context.Context {
+	if ctx == nil || trace.SpanContextFromContext(ctx).IsValid() {
+		return ctx
+	}
+	gc, ok := ctx.(*gin.Context)
+	if !ok || gc.Request == nil {
+		return ctx
+	}
+	span := trace.SpanFromContext(gc.Request.Context())
+	if !span.SpanContext().IsValid() {
+		return ctx
+	}
+	return trace.ContextWithSpan(ctx, span)
+}
+
+// ComTrace diz se o contexto já está dentro de um trace (inclusive o de um *gin.Context).
 func ComTrace(ctx context.Context) bool {
-	return trace.SpanContextFromContext(ctx).IsValid()
+	return trace.SpanContextFromContext(resolver(ctx)).IsValid()
 }
 
 // Gin abre o span de entrada (SERVER) de cada requisição e continua o trace de quem chamou (traceparent).
@@ -104,14 +123,24 @@ func Transporte(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = transporteOriginal
 	}
-	return otelhttp.NewTransport(base,
+	return transporteResolvido{otelhttp.NewTransport(base,
 		otelhttp.WithFilter(func(r *http.Request) bool { return ComTrace(r.Context()) }),
 		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
 			if alvo := r.Header.Get("X-Amz-Target"); alvo != "" { // KMS, Secrets Manager, SQS
 				return "AWS " + alvo
 			}
 			return r.Method + " " + r.URL.Host
-		}))
+		}))}
+}
+
+// transporteResolvido troca o contexto da requisição por um que enxerga o trace quando ele é um *gin.Context.
+type transporteResolvido struct{ base http.RoundTripper }
+
+func (t transporteResolvido) RoundTrip(r *http.Request) (*http.Response, error) {
+	if _, ok := r.Context().(*gin.Context); ok {
+		r = r.WithContext(resolver(r.Context()))
+	}
+	return t.base.RoundTrip(r)
 }
 
 // MonitorMongo: um span por comando, só dentro de um trace aberto. Sem o comando/filtro (pode ter documento).
@@ -119,6 +148,7 @@ func MonitorMongo() *event.CommandMonitor {
 	var abertos sync.Map // RequestID -> trace.Span
 	return &event.CommandMonitor{
 		Started: func(ctx context.Context, e *event.CommandStartedEvent) {
+			ctx = resolver(ctx)
 			if !ComTrace(ctx) {
 				return // fora de requisição, mensagem ou job: sem span solto
 			}
@@ -155,6 +185,7 @@ func (GanchoRedis) BeforeProcess(ctx context.Context, cmd redis.Cmder) (context.
 	if !ComTrace(ctx) {
 		return ctx, nil
 	}
+	ctx = resolver(ctx)
 	ctx, _ = tracer().Start(ctx, "redis "+cmd.Name(), trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(attribute.String("db.system", "redis"), attribute.String("db.operation.name", cmd.Name())))
 	return ctx, nil
@@ -176,6 +207,7 @@ func (GanchoRedis) BeforeProcessPipeline(ctx context.Context, cmds []redis.Cmder
 	if !ComTrace(ctx) {
 		return ctx, nil
 	}
+	ctx = resolver(ctx)
 	ctx, _ = tracer().Start(ctx, "redis pipeline", trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(attribute.String("db.system", "redis"), attribute.Int("db.operation.batch.size", len(cmds))))
 	return ctx, nil
@@ -256,7 +288,7 @@ func (ganchoLog) Fire(e *logrus.Entry) error {
 	if e.Context == nil {
 		return nil
 	}
-	if sc := trace.SpanContextFromContext(e.Context); sc.IsValid() {
+	if sc := trace.SpanContextFromContext(resolver(e.Context)); sc.IsValid() {
 		e.Data["trace.id"] = sc.TraceID().String()
 		e.Data["span.id"] = sc.SpanID().String()
 	}
