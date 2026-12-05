@@ -71,19 +71,39 @@ func Iniciar(ctx context.Context) (encerrar func(), err error) {
 // ctx (o padrão nos controllers). O *gin.Context não entrega o contexto da requisição em Value(): no gin 1.7 nunca,
 // e no 1.8+ só com engine.ContextWithFallback ligado, que por padrão não está. Ligar o fallback faria o cancelamento
 // do cliente propagar para as chamadas de saída; aqui só se copia o span, então Done/Err ficam como estão.
+//
+// O *gin.Context costuma chegar embrulhado: o http.Client com Timeout cria um context.WithDeadline em volta dele antes
+// do RoundTripper, e os services usam WithTimeout/WithValue/errgroup. Por isso não basta a asserção de tipo: o
+// Value(0) do gin devolve a *http.Request em todas as versões (1.7 a 1.9), e os contextos embrulhados repassam o
+// Value ao pai.
 func resolver(ctx context.Context) context.Context {
+	novo, _ := resolverMudou(ctx)
+	return novo
+}
+
+// resolverMudou é o resolver que também diz se trocou o contexto.
+func resolverMudou(ctx context.Context) (context.Context, bool) {
 	if ctx == nil || trace.SpanContextFromContext(ctx).IsValid() {
-		return ctx
+		return ctx, false
 	}
-	gc, ok := ctx.(*gin.Context)
-	if !ok || gc.Request == nil {
-		return ctx
+	req := requisicaoDoGin(ctx)
+	if req == nil {
+		return ctx, false
 	}
-	span := trace.SpanFromContext(gc.Request.Context())
+	span := trace.SpanFromContext(req.Context())
 	if !span.SpanContext().IsValid() {
-		return ctx
+		return ctx, false
 	}
-	return trace.ContextWithSpan(ctx, span)
+	return trace.ContextWithSpan(ctx, span), true
+}
+
+// requisicaoDoGin devolve a requisição de um *gin.Context, mesmo embrulhado por outros contextos.
+func requisicaoDoGin(ctx context.Context) *http.Request {
+	if gc, ok := ctx.(*gin.Context); ok {
+		return gc.Request
+	}
+	req, _ := ctx.Value(0).(*http.Request) // chave 0 do gin: devolve c.Request
+	return req
 }
 
 // ComTrace diz se o contexto já está dentro de um trace (inclusive o de um *gin.Context).
@@ -137,8 +157,8 @@ func Transporte(base http.RoundTripper) http.RoundTripper {
 type transporteResolvido struct{ base http.RoundTripper }
 
 func (t transporteResolvido) RoundTrip(r *http.Request) (*http.Response, error) {
-	if _, ok := r.Context().(*gin.Context); ok {
-		r = r.WithContext(resolver(r.Context()))
+	if novo, mudou := resolverMudou(r.Context()); mudou {
+		r = r.WithContext(novo)
 	}
 	return t.base.RoundTrip(r)
 }
