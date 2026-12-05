@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -139,4 +140,70 @@ func TestGinContextForaDeTraceNaoCriaSpan(t *testing.T) {
 	m.Started(c, comandoMongo(t))
 	assert.Empty(t, gravador.Ended())
 	_ = sdktrace.SpanProcessor(gravador)
+}
+
+// O http.Client com Timeout embrulha o contexto da requisição num context.WithDeadline antes de chegar ao
+// RoundTripper, e services costumam embrulhar o ctx com WithTimeout/WithValue. O *gin.Context deixa de ser o tipo
+// direto, mas Value() continua repassando ao pai. Regressão: o frontend-bff usa http.Client{Timeout: 60s}.
+
+func TestTransporteComClienteComTimeoutEGinContextComoCtx(t *testing.T) {
+	preparar(t)
+	var recebido string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recebido = r.Header.Get("traceparent")
+	}))
+	defer srv.Close()
+	cli := &http.Client{Timeout: 10 * time.Second, Transport: Transporte(http.DefaultTransport)}
+
+	dentroDeRequisicao(t, func(c *gin.Context) {
+		req, err := http.NewRequestWithContext(c, http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := cli.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+	})
+	assert.True(t, strings.HasPrefix(recebido, "00-4bf92f3577b34da6a3ce929d0e0e4736-"), "veio %q", recebido)
+}
+
+func TestTransporteComGinContextEmbrulhadoPorWithTimeoutEWithValue(t *testing.T) {
+	preparar(t)
+	var recebido string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recebido = r.Header.Get("traceparent")
+	}))
+	defer srv.Close()
+	cli := &http.Client{Transport: Transporte(http.DefaultTransport)}
+
+	type chave struct{}
+	dentroDeRequisicao(t, func(c *gin.Context) {
+		ctx, cancelar := context.WithTimeout(context.WithValue(c, chave{}, "x"), time.Minute)
+		defer cancelar()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := cli.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+	})
+	assert.True(t, strings.HasPrefix(recebido, "00-4bf92f3577b34da6a3ce929d0e0e4736-"), "veio %q", recebido)
+}
+
+func TestMongoELogComGinContextEmbrulhado(t *testing.T) {
+	gravador := preparar(t)
+	m := MonitorMongo()
+	dentroDeRequisicao(t, func(c *gin.Context) {
+		ctx, cancelar := context.WithTimeout(c, time.Minute)
+		defer cancelar()
+		m.Started(ctx, comandoMongo(t))
+		m.Succeeded(ctx, &event.CommandSucceededEvent{CommandFinishedEvent: event.CommandFinishedEvent{RequestID: 7}})
+		e := logrus.NewEntry(logrus.New()).WithContext(ctx)
+		require.NoError(t, ganchoLog{}.Fire(e))
+		assert.Equal(t, "4bf92f3577b34da6a3ce929d0e0e4736", e.Data["trace.id"])
+	})
+	var achou bool
+	for _, s := range gravador.Ended() {
+		if s.Name() == "find accounts.contas" {
+			achou = true
+		}
+	}
+	assert.True(t, achou)
 }
