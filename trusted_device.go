@@ -105,7 +105,7 @@ func (a *InternalTrustedDevice) Validate() gin.HandlerFunc {
 			return
 		}
 
-		req, err := http.NewRequest("POST", a.settings.URL, bytes.NewReader(b))
+		req, err := http.NewRequestWithContext(c.Request.Context(), "POST", a.settings.URL, bytes.NewReader(b))
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusForbidden, defaultError)
 			return

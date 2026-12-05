@@ -2,6 +2,7 @@ package grok
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io/ioutil"
 	"net/http"
@@ -175,7 +176,7 @@ func (a *APIAuthorize) PermissionsRequired(scopes []string) gin.HandlerFunc {
 		jwt := c.Request.Header.Get("authorization")
 
 		for _, elemScope := range scopes {
-			if !a.verifyAuthorizationPermission(elemScope, jwt, currentIdentity, *url) {
+			if !a.verifyAuthorizationPermission(c.Request.Context(), elemScope, jwt, currentIdentity, *url) {
 				valid = false
 				c.AbortWithStatus(http.StatusForbidden)
 				return
@@ -208,7 +209,7 @@ func IsPartner(c *gin.Context) bool {
 }
 
 // verifyAuthorizationPermission ...
-func (a *APIAuthorize) verifyAuthorizationPermission(scope string, jwt string,
+func (a *APIAuthorize) verifyAuthorizationPermission(ctx context.Context, scope string, jwt string,
 	currentIdentity string, url string) bool {
 
 	payload := struct {
@@ -222,7 +223,7 @@ func (a *APIAuthorize) verifyAuthorizationPermission(scope string, jwt string,
 		return false
 	}
 
-	req, err := http.NewRequest("POST", url, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
 	if err != nil {
 		return false
 	}
@@ -260,7 +261,7 @@ func (a *APIAuthorize) PostAuthorization(c *gin.Context, scope string, URL strin
 		return nil, NewError(http.StatusForbidden, "SCOPE_NOT_FOUND", "error token scope not found")
 	}
 
-	req, err := http.NewRequest("POST", URL, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(c.Request.Context(), "POST", URL, bytes.NewReader(b))
 	if err != nil {
 		return nil, NewError(http.StatusForbidden, "ERROR_POST", "error on post to authorizations")
 	}
@@ -282,7 +283,7 @@ func (a *APIAuthorize) PostAuthorization(c *gin.Context, scope string, URL strin
 func (a *APIAuthorize) GetAccounts(c *gin.Context, accountID string, URL string) (*http.Response, error) {
 
 	newURL := strings.Replace(URL, ":account_id", accountID, -1)
-	req, err := http.NewRequest("GET", newURL, nil)
+	req, err := http.NewRequestWithContext(c.Request.Context(), "GET", newURL, nil)
 	if err != nil {
 		return nil, NewError(http.StatusForbidden, "ERROR_GET", "error on get to accounts")
 	}
