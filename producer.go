@@ -20,16 +20,20 @@ import (
 type MessageBrokerProducer struct {
 	snsSvc *sns.SNS
 
-	// Presentes só quando NewMessageBrokerProducer detecta sessão em modo RabbitMQ (ver rabbitmq.go).
-	amqpConn    *amqp.Connection
-	amqpChannel *amqp.Channel
+	// Presente só quando NewMessageBrokerProducer detecta sessão em modo RabbitMQ (ver rabbitmq.go). Refaz a conexão e
+	// o canal sozinho quando fecham (ver rabbitmq_reconnect.go).
+	amqp *amqpProducerLink
 }
 
 // NewMessageBrokerProducer ...
 func NewMessageBrokerProducer(s *session.Session) *MessageBrokerProducer {
 	if endpoint, ok := isAMQPEndpoint(s); ok {
-		conn, ch := amqpDial(endpoint)
-		return &MessageBrokerProducer{amqpConn: conn, amqpChannel: ch}
+		link := newAMQPProducerLink(endpoint, dialAMQP)
+		// falha de conexão no boot segue sendo fatal (igual a mongo.go/redis.go); depois do boot, reconecta sozinho
+		if _, err := link.channel(); err != nil {
+			logrus.WithError(err).Panic("error connecting to RabbitMQ")
+		}
+		return &MessageBrokerProducer{amqp: link}
 	}
 
 	snsSvc := sns.New(s)
@@ -88,7 +92,7 @@ func (p *MessageBrokerProducer) PublishWithAttributesContext(ctx context.Context
 		return "", err
 	}
 
-	if p.amqpChannel != nil {
+	if p.amqp != nil {
 		return p.publishAMQP(ctx, topicID, body, attributes)
 	}
 
@@ -151,10 +155,6 @@ func (p *MessageBrokerProducer) PublishWithAttributesContext(ctx context.Context
 // é implementada. Se algum serviço migrado depender de deduplicação FIFO de verdade, isso precisa de
 // desenho específico antes de migrar aquele fluxo.
 func (p *MessageBrokerProducer) publishAMQP(ctx context.Context, topicID string, body []byte, attributes map[string]string) (string, error) {
-	if err := amqpDeclareTopicExchange(p.amqpChannel, topicID); err != nil {
-		return "", err
-	}
-
 	messageID := amqpNewMessageID()
 
 	msg := amqp.Publishing{
@@ -170,13 +170,35 @@ func (p *MessageBrokerProducer) publishAMQP(ctx context.Context, topicID string,
 		_, fim = telemetria.Publicando(ctx, topicID, "", &msg)
 	}
 
-	err := p.amqpChannel.Publish(
-		topicID, // exchange
-		"",      // routing key (fanout ignora)
-		false,   // mandatory
-		false,   // immediate
-		msg,
-	)
+	// Duas tentativas: se o canal/conexão estiver fechado, refaz e tenta de novo uma vez. Outros erros voltam direto.
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		var ch amqpChan
+		ch, err = p.amqp.channel()
+		if err != nil {
+			break
+		}
+
+		err = amqpDeclareTopicExchange(ch, topicID)
+		if err == nil {
+			err = ch.Publish(
+				topicID, // exchange
+				"",      // routing key (fanout ignora)
+				false,   // mandatory
+				false,   // immediate
+				msg,
+			)
+		}
+		if err == nil {
+			break
+		}
+
+		if !isAMQPClosedErr(err) {
+			break
+		}
+		logrus.WithError(err).Warnf("RabbitMQ: canal fechado ao publicar em %s; reconectando", topicID)
+		p.amqp.invalidate(ch)
+	}
 	fim(err)
 	if err != nil {
 		return "", err

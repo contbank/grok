@@ -44,7 +44,9 @@ func amqpDial(url string) (*amqp.Connection, *amqp.Channel) {
 // amqpDeclareTopicExchange garante (idempotente) que o "tópico" existe como exchange fanout durável —
 // equivalente ao createTopicIfNotExists do SNS (producer.go), com fan-out nativo do RabbitMQ no lugar da
 // inscrição SNS->SQS manual.
-func amqpDeclareTopicExchange(ch *amqp.Channel, topicID string) error {
+func amqpDeclareTopicExchange(ch interface {
+	ExchangeDeclare(name, kind string, durable, autoDelete, internal, noWait bool, args amqp.Table) error
+}, topicID string) error {
 	return ch.ExchangeDeclare(
 		topicID,  // name
 		"fanout", // kind
