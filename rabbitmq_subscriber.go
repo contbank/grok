@@ -56,6 +56,10 @@ func (s *MessageBrokerSubscriber) runAMQP() error {
 		s.handleAMQPDelivery(delivery)
 	}
 
+	// O canal de entregas só fecha quando a conexão ou o canal do consumer cai. O consumer não reconecta: o Run
+	// retorna e o processo termina, e o orquestrador (Kubernetes) o recria com conexão nova. Antes isso era silencioso.
+	logrus.Errorf("RabbitMQ: conexão do consumer %s fechada; encerrando para o orquestrador reiniciar", s.subscriberID)
+
 	return nil
 }
 
