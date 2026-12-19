@@ -25,10 +25,11 @@ type MessageBrokerProducer struct {
 	amqp *amqpProducerLink
 }
 
-// NewMessageBrokerProducer ...
-func NewMessageBrokerProducer(s *session.Session) *MessageBrokerProducer {
+// NewMessageBrokerProducer cria o produtor. As opções (WithPublisherConfirms, WithMandatory, WithConfirmTimeout) são
+// opcionais, só valem para RabbitMQ e, sem elas, o comportamento é o de sempre (publicação sem confirmação).
+func NewMessageBrokerProducer(s *session.Session, opts ...ProducerOption) *MessageBrokerProducer {
 	if endpoint, ok := isAMQPEndpoint(s); ok {
-		link := newAMQPProducerLink(endpoint, dialAMQP)
+		link := newAMQPProducerLinkWithConfig(endpoint, dialAMQP, newProducerConfig(opts))
 		// falha de conexão no boot segue sendo fatal (igual a mongo.go/redis.go); depois do boot, reconecta sozinho
 		if _, err := link.channel(); err != nil {
 			logrus.WithError(err).Panic("error connecting to RabbitMQ")
@@ -179,8 +180,10 @@ func (p *MessageBrokerProducer) publishAMQP(ctx context.Context, topicID string,
 			break
 		}
 
-		err = amqpDeclareTopicExchange(ch, topicID)
-		if err == nil {
+		if p.amqp.confirms {
+			// canal próprio em modo confirm: só volta com sucesso depois do ack do broker
+			err = p.amqp.publishConfirmed(ctx, ch, topicID, msg)
+		} else if err = amqpDeclareTopicExchange(ch, topicID); err == nil {
 			err = ch.Publish(
 				topicID, // exchange
 				"",      // routing key (fanout ignora)

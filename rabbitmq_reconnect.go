@@ -3,6 +3,7 @@ package grok
 import (
 	"errors"
 	"sync"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"github.com/sirupsen/logrus"
@@ -38,7 +39,7 @@ func (c realAMQPConn) Channel() (amqpChan, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ch, nil
+	return realChan{ch}, nil
 }
 
 func dialAMQP(url string) (amqpConn, error) {
@@ -70,13 +71,28 @@ type amqpProducerLink struct {
 	url  string
 	dial func(url string) (amqpConn, error)
 
+	// Publisher confirms e mandatory (opcionais, ver rabbitmq_confirms.go). Com confirms ligado, o canal do link é
+	// aberto em modo confirm: o link é próprio deste produtor, então o modo não afeta nenhum outro canal.
+	confirms  bool
+	mandatory bool
+	timeout   time.Duration
+	returned  returnedMessages
+	io        sync.RWMutex        // declaração da exchange (exclusiva) × publicações (compartilhada), só no modo confirm
+	declared  map[string]struct{} // exchanges já declaradas no canal atual (modo confirm)
+
 	mu   sync.Mutex
 	conn amqpConn
 	ch   amqpChan
 }
 
 func newAMQPProducerLink(url string, dial func(string) (amqpConn, error)) *amqpProducerLink {
-	return &amqpProducerLink{url: url, dial: dial}
+	return &amqpProducerLink{url: url, dial: dial, timeout: DefaultConfirmTimeout}
+}
+
+func newAMQPProducerLinkWithConfig(url string, dial func(string) (amqpConn, error), cfg producerConfig) *amqpProducerLink {
+	l := newAMQPProducerLink(url, dial)
+	l.confirms, l.mandatory, l.timeout = cfg.confirms, cfg.mandatory, cfg.timeout
+	return l
 }
 
 // channel devolve um canal aberto, reconectando (conexão e/ou canal) se preciso. Nunca dá panic: devolve o erro.
@@ -108,6 +124,12 @@ func (l *amqpProducerLink) channel() (amqpChan, error) {
 		_ = l.conn.Close()
 		l.conn, l.ch = nil, nil
 		return nil, err
+	}
+	if l.confirms {
+		if err := l.setupConfirm(ch); err != nil {
+			_ = ch.Close()
+			return nil, err
+		}
 	}
 	l.ch = ch
 
